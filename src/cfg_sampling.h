@@ -52,5 +52,16 @@ public:
     double Grade(Configuration& cfg);                       // returns MV grade for cfg. Also adds "MV_grade" feature to cfg. In contrast to GetGrade() is safe and clears maxvol.B after. Does not change cfgs_queue. If some configurations are accumulated for multiple selection calls Select() before procissing cfg to finalize their selection
  
     void Evaluate(Configuration& cfg);                       // Process cfg depending on setiings
+
+    // Grade() and Evaluate() of a configuration that was not built, from its grade evaluated elsewhere
+    // (LAMMPS with the GPU MTP, MLMTPR_cuda::CalcLammps). Only for selection by neighborhoods or by
+    // energies alone (DirectSupported()). ok: the grade of this process's nbh_count neighborhoods is
+    // known: by neighborhoods their maximal grade, by energies the grade of their energy gradient egrad
+    // (CoeffCount() values) before the weight and scaling of PrepareMatrix(). For an MPI-distributed
+    // configuration (splited) all processes call it. Returns false if Evaluate() of the configuration
+    // is needed (it is to be saved or breaks the run, or its grade is not known on some process), on
+    // all processes alike; else does what Evaluate() would do.
+    bool DirectSupported() const;
+    bool EvaluateDirect(bool ok, int nbh_count, double grade, const double* egrad, bool splited);
 };
 #endif // MLIP_SAMPLING_H

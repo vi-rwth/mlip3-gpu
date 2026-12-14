@@ -78,8 +78,28 @@ MtprCudaHost mtpr_cuda_host(MtprCudaPot* P, int nsites, int total_nbrs, int nato
 //! fill the next sites meanwhile. Chunks must be submitted in order.
 void mtpr_cuda_submit(MtprCudaPot* P, int b, int e);
 
-//! Submit any remaining sites, wait, and leave the outputs in the staging buffers.
+//! Submit any remaining sites, wait, and leave the outputs in the staging buffers. Also waits for
+//! work other modules enqueued on the stream of mtpr_cuda_slab().
 void mtpr_cuda_finish(MtprCudaPot* P);
+
+//! Device view of the input slab of the current batch of a raw LAMMPS list (mtpr_cuda_host with
+//! filter_cutoff > 0), for kernels of other modules on the same data (mtpr_grade_slab). Valid after
+//! all sites were submitted and before mtpr_cuda_finish: work enqueued on `stream` (a cudaStream_t)
+//! then runs after the slab's copies, and mtpr_cuda_finish waits for it.
+struct MtprCudaSlab
+{
+    int nsites = 0, total = 0;          //!< sites, entries of the raw list
+    double cutoff = 0.0;                //!< neighbors with distance >= cutoff are not in the neighborhood
+    const int *off = nullptr;           //!< [nsites+1] CSR offsets into nbr
+    const int *center = nullptr;        //!< [nsites] atom index of the central atom
+    const int *nbr = nullptr;           //!< [total] atom index (LAMMPS flag bits above MTPR_CUDA_NEIGHMASK)
+    const int *atype = nullptr;         //!< [natoms] relative type
+    const double *pos = nullptr;        //!< [natoms][3]
+    void* stream = nullptr;
+};
+//! False if the current batch is not entirely on the device (some sites are evaluated on the host)
+//! or is not a raw LAMMPS list.
+bool mtpr_cuda_slab(MtprCudaPot* P, MtprCudaSlab& S);
 
 //! Abandon the current batch: wait for submitted work and discard it.
 void mtpr_cuda_cancel(MtprCudaPot* P);

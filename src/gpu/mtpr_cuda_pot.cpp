@@ -275,13 +275,14 @@ bool MLMTPR_cuda::CalcEFS_positions(Configuration& cfg)
 bool MLMTPR_cuda::CalcLammps(int inum, int nall, const int* ilist, const int* numneigh,
                              int* const* firstneigh, const double* lattice, double* const* x,
                              const int* types, double** f, double& en, double* stresses,
-                             double* site_en, bool list_unchanged)
+                             double* site_en, bool list_unchanged, LammpsGrade* grade)
 {
+    if (grade != nullptr) grade->done = false;
     if (dev_ == nullptr) return false;
     try {
         SelectDevice();
         return CalcLammpsGpu(inum, nall, ilist, numneigh, firstneigh, lattice, x,
-                             types, f, en, stresses, site_en, list_unchanged && list_reuse_);
+                             types, f, en, stresses, site_en, list_unchanged && list_reuse_, grade);
     } catch (const MtprCudaError& e) {
         DisableGpu(e.what());
     } catch (const std::bad_alloc&) {
@@ -294,7 +295,7 @@ bool MLMTPR_cuda::CalcLammps(int inum, int nall, const int* ilist, const int* nu
 bool MLMTPR_cuda::CalcLammpsGpu(int inum, int nall, const int* ilist, const int* numneigh,
                              int* const* firstneigh, const double* lattice, double* const* x,
                              const int* types, double** f, double& en, double* stresses,
-                             double* site_en, bool list_unchanged)
+                             double* site_en, bool list_unchanged, LammpsGrade* grade)
 {
     const double t0 = timing_ ? wall() : 0.0;
 
@@ -331,13 +332,17 @@ bool MLMTPR_cuda::CalcLammpsGpu(int inum, int nall, const int* ilist, const int*
     const int nchunks = std::max(1, std::min(inum, chunks_ > 0 ? chunks_ : std::min(16, (inum + 127) / 128)));
     int chunk_b = 0, chunk = 1;
     int chunk_e = (int)((long)inum * chunk / nchunks);
-    if (!H.list_kept) H.off[0] = 0;
+    if (!H.list_kept) {
+        H.off[0] = 0;
+        lmp_nmax_ = 0;
+    }
     for (int ii = 0; ii < inum; ii++) {
         if (!H.list_kept) {                    // else the list of the previous call is in place
             const int i = ilist[ii];
             const int n = numneigh[i];
             H.center[ii] = i;
             H.off[ii + 1] = H.off[ii] + n;
+            lmp_nmax_ = std::max(lmp_nmax_, n);
             std::memcpy(H.nbr + H.off[ii], firstneigh[i], sizeof(int) * n);   // masked on device
         }
         if (ii + 1 == chunk_e) {
@@ -348,9 +353,16 @@ bool MLMTPR_cuda::CalcLammpsGpu(int inum, int nall, const int* ilist, const int*
             chunk_e = (int)((long)inum * ++chunk / nchunks);
         }
     }
+    // the grade on the device from the same input, concurrently with the EFS kernels
+    const double* gres = grade != nullptr ? GradeLammps(*grade) : nullptr;
     const double t2 = timing_ ? wall() : 0.0;
     mtpr_cuda_finish(dev_);
     const double t3 = timing_ ? wall() : 0.0;
+    if (gres != nullptr) {
+        grade->grade = gres[0];
+        grade->egrad = grade->by_cfg ? gres + 1 : nullptr;
+        grade->done = true;
+    }
 
     en = 0.0;
     for (int ii = 0; ii < inum; ii++) en += H.site_e[ii];
@@ -484,6 +496,27 @@ bool MLMTPR_cuda::GradeGpu(Configuration& cfg, double* invA, unsigned long long 
         DisableGrade(e.what());
     }
     return false;
+}
+
+const double* MLMTPR_cuda::GradeLammps(const LammpsGrade& lg)
+{
+    if (!grade_gpu_) return nullptr;
+    MtprCudaSlab S;
+    if (!mtpr_cuda_slab(dev_, S)) return nullptr;      // some sites on the host
+    try {
+        if (grade_ == nullptr) {
+            char why[256] = {0};
+            grade_ = mtpr_train_create(flat_pot(), why, sizeof(why), false);
+            if (grade_ == nullptr) {
+                DisableGrade(why);
+                return nullptr;
+            }
+        }
+        return mtpr_grade_slab(grade_, S, lmp_nmax_, lg.invA, lg.invA_id, lg.by_cfg);
+    } catch (const std::exception& e) {     // CUDA errors (std::runtime_error), host memory
+        DisableGrade(e.what());
+    }
+    return nullptr;
 }
 
 void MLMTPR_cuda::CalcSiteEnergyGrads(Configuration& cfg, double* out_se_grads)

@@ -119,11 +119,13 @@ Extrapolation grades for active learning also run on the GPU whenever the GPU
 potential is used: in LAMMPS with `gpu=true` and `extrapolation_control=true`,
 and in `mlp calculate_grade` or `mlp sample` with `--gpu=true`. This covers both
 `--al_mode=cfg` (energy weight, the default) and `--al_mode=nbh` (site energy
-weight). For `nbh`, the whole grade runs on the GPU. For `cfg`, the GPU computes
-the energy gradient and the small remaining product runs on the CPU. Grades
-always use FP64. Selection states with force or stress weights still compute
-those gradients on the CPU. Set `MLIP_GPU_GRADE=0` to compute all grades on the
-CPU.
+weight). Grades always use FP64. In LAMMPS the grade is computed on the GPU from
+the neighbor list already there for the forces, alongside the force kernels, and
+only the grade is copied back. The host builds a configuration only when it is
+saved (`threshold_save`) or stops the run (`threshold_break`), and grades that
+one again the usual way. Selection states with force or stress weights still
+compute those gradients on the CPU, and in LAMMPS they use the configuration
+path. Set `MLIP_GPU_GRADE=0` to compute all grades on the CPU.
 
 ## LAMMPS interface
 

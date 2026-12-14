@@ -19,7 +19,8 @@
  *   For the least-squares steps (MTPR_trainer::LinOptimize), mtpr_train_slae() assembles the system for
  *   the linear coefficients (MTPR_trainer::AddToSLAE over the set) on the device.
  *   For active learning, mtpr_grade() evaluates the gradients of the site energies and the extrapolation
- *   grades of a batch of neighborhoods (used by MLMTPR_cuda).
+ *   grades of a batch of neighborhoods, and mtpr_grade_slab() the grade of a LAMMPS batch already on the
+ *   device for the EFS (used by MLMTPR_cuda).
  */
 #ifndef MLIP_GPU_MTPR_CUDA_TRAIN_H
 #define MLIP_GPU_MTPR_CUDA_TRAIN_H
@@ -106,12 +107,26 @@ void mtpr_train_slae(MtprCudaTrain* T, const double* w, const double* y, double*
 //! dist, nbr_type; the other fields are unused). Outputs (host arrays, each may be nullptr):
 //!   rows[s][CoeffCount]   gradient g of site s's energy (AnyLocalMLIP::CalcSiteEnergyGrad)
 //!   grades[s]             max_j |(g invA^T)_j| (MaxVol::CalcSwapGrade with one row per site)
-//!   energy_grad[CoeffCount]  sum of the rows (AnyLocalMLIP::CalcEnergyGrad, selection by configurations)
+//!   energy_grad[CoeffCount]  sum of the rows (AnyLocalMLIP::CalcEnergyGrad, selection by configurations);
+//!                         computed alone (grades and rows must be nullptr then)
 //! invA: MaxVol's n x n invA (MaxVol::InvA()), needed for the grades only and uploaded only when invA_id
 //! (MaxVol::InvAId()) differs from the last call's. Always FP64, with the coefficients of
 //! mtpr_train_create() / mtpr_train_set_coeffs().
 void mtpr_grade(MtprCudaTrain* T, const MtprTrainSet& S, double* invA, unsigned long long invA_id,
                 double* grades, double* rows, double* energy_grad = nullptr);
+
+//! The same for the batch of the EFS evaluation of a raw LAMMPS list, whose input is on the device
+//! (mtpr_cuda_slab), without host work: enqueues on the slab's stream the neighborhoods (filtered by
+//! the cutoff as MLIP_CalcCfgForLammps does), and
+//!   by neighborhoods (by_cfg false): the maximal grade of the sites,
+//!   by configurations: the gradient g of the energy of the sites and the grade max_j |(g invA^T)_j|
+//!   (without the weight and the scaling of CfgSelection::PrepareMatrix).
+//! nmax: an upper bound of the number of neighbors of a site (e.g. the largest count of the raw list).
+//! Returns pinned host memory that holds, once mtpr_cuda_finish returned, [0] the grade and, by
+//! configurations, [1 .. CoeffCount] g; valid until the next call.
+struct MtprCudaSlab;
+const double* mtpr_grade_slab(MtprCudaTrain* T, const MtprCudaSlab& S, int nmax, const double* invA,
+                              unsigned long long invA_id, bool by_cfg);
 
 //! Profiling builds (-DMLIP_TRAIN_TIMING): clock cycles per kernel phase, summed over the blocks
 //! since the last reset (forward, gradient and, if jac != nullptr, least-squares derivative kernel;

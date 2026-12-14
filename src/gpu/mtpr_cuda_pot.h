@@ -61,10 +61,28 @@ public:
     //! uses the regular path. list_unchanged: the list (ilist, numneigh, firstneigh and the
     //! atom indices in it) is the one of the previous call, as between two neighbor list
     //! builds of LAMMPS; it is then not copied to the device again.
+    //! grade: extrapolation control (CfgSampling::EvaluateDirect) evaluated with the EFS on the device
+    //! from the same input, see LammpsGrade.
+    struct LammpsGrade;
     bool CalcLammps(int inum, int nall, const int* ilist, const int* numneigh,
                     int* const* firstneigh, const double* lattice, double* const* x,
                     const int* types, double** f, double& en, double* stresses,
-                    double* site_en, bool list_unchanged = false);
+                    double* site_en, bool list_unchanged = false, LammpsGrade* grade = nullptr);
+
+    //! The extrapolation grade of the configuration of a CalcLammps call (mtpr_grade_slab). In: the
+    //! MaxVol state of the sampler and its mode. Out (set by CalcLammps): done is false if the grade was
+    //! not evaluated (then the caller has to evaluate it the usual way); else grade is, by neighborhoods,
+    //! the maximal grade of the sites, by configurations the grade of the energy gradient egrad
+    //! (CoeffCount values) before the weight and scaling of CfgSelection::PrepareMatrix.
+    struct LammpsGrade
+    {
+        double* invA = nullptr;
+        unsigned long long invA_id = 0;
+        bool by_cfg = false;
+        bool done = false;
+        double grade = 0.0;
+        const double* egrad = nullptr;
+    };
 
 private:
     void DisableGpu(const std::string& why);
@@ -72,7 +90,10 @@ private:
     bool CalcLammpsGpu(int inum, int nall, const int* ilist, const int* numneigh,
                        int* const* firstneigh, const double* lattice, double* const* x,
                        const int* types, double** f, double& en, double* stresses,
-                       double* site_en, bool list_unchanged);
+                       double* site_en, bool list_unchanged, LammpsGrade* grade);
+    //! Enqueue mtpr_grade_slab() for the submitted batch; the result pointer, or nullptr if the
+    //! grade is to be evaluated the usual way.
+    const double* GradeLammps(const LammpsGrade& lg);
     //! Positions-mode evaluation; returns false (with nothing changed in cfg) if some
     //! neighbor vector cannot be expressed as (pos[n] + lattice shift) - pos[c].
     bool CalcEFS_positions(Configuration& cfg);
@@ -97,6 +118,7 @@ private:
     bool grade_gpu_ = true;         // MLIP_GPU_GRADE=0 or a failure: gradients and grades on the CPU
     std::vector<int> g_off_, g_stype_, g_ntype_;            // host batch of mtpr_grade()
     std::vector<double> g_vx_, g_vy_, g_vz_, g_dist_;
+    int lmp_nmax_ = 0;              // largest neighbor count of the LAMMPS list on the device
 };
 
 #endif // MLIP_GPU_MTPR_CUDA_POT_H

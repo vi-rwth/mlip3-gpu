@@ -218,10 +218,15 @@ Wrapper::Wrapper(const Settings& settings)
     // Plain EFS evaluation with MLIP: LAMMPS may bypass Process() (see EFSOnly, GpuDirect)
     efs_only = p_mlip != nullptr && enable_EFScalc && !enable_abinitio && !enable_lotf && !enable_learn &&
                !enable_sampling && !enable_select && !enable_err_check && cfgs_fnm.empty();
+    // the same with extrapolation control: with the GPU MTP, the grades are then evaluated on the
+    // device too (see SamplerDirect)
+    sampling_direct = p_mlip != nullptr && p_sampler != nullptr && enable_EFScalc && enable_sampling &&
+                      !enable_abinitio && !enable_lotf && !enable_learn && !enable_select &&
+                      !enable_err_check && cfgs_fnm.empty() && p_sampler->DirectSupported();
     if (const char* d = std::getenv("MLIP_LAMMPS_DIRECT"))   // testing: 0 forces Process()
-        if (std::atoi(d) == 0) efs_only = false;
+        if (std::atoi(d) == 0) efs_only = sampling_direct = false;
 #ifdef MLIP_CUDA
-    if (enable_gpu && efs_only)
+    if (enable_gpu && (efs_only || sampling_direct))
         p_gpu_direct = dynamic_cast<MLMTPR_cuda*>(p_mlip);
     if (const char* d = std::getenv("MLIP_GPU_DIRECT"))      // testing: 0 forces Process()
         if (std::atoi(d) == 0) p_gpu_direct = nullptr;

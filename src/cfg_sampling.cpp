@@ -6,6 +6,7 @@
 
 #include "cfg_sampling.h"
 #include <sstream>
+#include <cmath>
 #include <numeric>
 #include <algorithm>
 
@@ -222,4 +223,71 @@ void CfgSampling::Evaluate(Configuration & cfg)
         else if (max_grade > threshold_break)                    // break only on the current process (unpredictable behavior when run on >1 cores)
             throw MlipException("Breaking threshold exceeded (MV-grade: "+to_string(max_grade)+")");
     }
+}
+
+bool CfgSampling::DirectSupported() const
+{
+    return MV_frc_cmpnts_weight == 0.0 && MV_str_cmpnts_weight == 0.0 &&
+           ((MV_nbh_cmpnts_weight != 0.0) != (MV_ene_cmpnts_weight != 0.0));
+}
+
+bool CfgSampling::EvaluateDirect(bool ok, int nbh_count, double grade, const double* egrad, bool splited)
+{
+    const bool by_cfg = MV_ene_cmpnts_weight != 0.0;
+    ok = ok && cfg_added_count == 0 && DirectSupported() && (!by_cfg || egrad != nullptr);
+
+    // max_grade as Grade() returns it; decide: the grade on which the decisions of Evaluate() depend
+    // (the maximum over the processes for an MPI-distributed configuration)
+    double max_grade = 0.0, decide = 0.0;
+    if (!splited)
+    {
+        if (!ok)
+            return false;
+        if (nbh_count == 0)
+            max_grade = 0.0;
+        else if (by_cfg)        // the row of PrepareMatrix() is egrad * weight / scale
+            max_grade = grade * fabs(MV_ene_cmpnts_weight) / pow(nbh_count, wgt_scale_power/2.0);
+        else
+            max_grade = grade;
+        decide = max_grade;
+    }
+    else if (by_cfg)            // the grade of the sum of the processes' gradients, as PrepareMatrix()
+    {
+        const int n = p_mlip->CoeffCount();
+        vector<double> loc(n + 2, 0.0), sum(n + 2, 0.0);
+        if (ok)
+            memcpy(loc.data(), egrad, n*sizeof(double));
+        loc[n] = nbh_count;
+        loc[n + 1] = ok ? 0.0 : 1.0;
+        MPI_Allreduce(loc.data(), sum.data(), n + 2, MPI_DOUBLE, MPI_SUM, mpi.comm);
+        if (sum[n + 1] != 0.0 || sum[n] == 0.0)
+            return false;
+        const double scale = pow(sum[n], wgt_scale_power/2.0);
+        maxvol.B.resize(1, n);
+        for (int i=0; i<n; i++)
+            maxvol.B(0, i) = sum[i] * (MV_ene_cmpnts_weight / scale);
+        max_grade = decide = maxvol.CalcSwapGrade();
+        maxvol.B.resize(0, n);
+    }
+    else                        // by neighborhoods: the local maximum; Evaluate() breaks on the global one
+    {
+        double loc[2] = { (ok && nbh_count > 0) ? grade : 0.0, ok ? 0.0 : 1.0 }, glob[2];
+        MPI_Allreduce(loc, glob, 2, MPI_DOUBLE, MPI_MAX, mpi.comm);
+        if (glob[1] != 0.0)
+            return false;
+        max_grade = loc[0];
+        decide = glob[0];
+    }
+
+    if ((decide > threshold_sample && !sampled_cfgs_fnm.empty()) ||
+        (threshold_break > threshold_sample && decide > threshold_break))
+        return false;
+
+    cfg_eval_count++;
+    std::stringstream logstrm1;
+    logstrm1 << "Sampling: cfg# " << cfg_eval_count
+             << "\tgrade: " << max_grade
+             << endl;
+    MLP_LOG(tagname, logstrm1.str());
+    return true;
 }

@@ -78,9 +78,9 @@ pair_coeff * *
   (not `min_style cg`); use FP64 for tight relaxations, finite differences, or
   active-learning `extrapolation_control=true`.
 - With `gpu=true`, `extrapolation_control=true` computes the extrapolation
-  grades on the GPU (FP64) for both `cfg` and `nbh` active-learning modes.
-  Configurations are still assembled on the host, so this path is slower than
-  plain GPU MD.
+  grades on the GPU (FP64) for both `cfg` and `nbh` active-learning modes, from
+  the neighbor list already on the device for the forces. A configuration is
+  built on the host only for steps that are saved or stop the run.
 - For multi-GPU MPI runs, use one MPI rank per GPU.
 
 Ready-to-run CPU, GPU FP64, and GPU FP32 input scripts using a bundled Cu

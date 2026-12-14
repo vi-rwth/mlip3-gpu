@@ -276,6 +276,7 @@ struct MtprCudaPot
     cudaStream_t cs = nullptr, ks[NKS] = {};
     std::vector<cudaEvent_t> ev;          // per chunk: its H2D copy is done
     cudaEvent_t ev_zero = nullptr;        // force memset done
+    cudaEvent_t ev_cs = nullptr;          // cs done (with the work of mtpr_cuda_slab users), joined on finish
     cudaEvent_t ev_join[NKS] = {};        // compute stream k done
     int  nsub = 0;            // chunks submitted to the device in the current batch
     int  sub_end = 0;         // sites submitted so far
@@ -1134,6 +1135,7 @@ MtprCudaPot* mtpr_cuda_upload(const MtprFlatPot& Ph, bool fp32)
         CUDA_CHECK(cudaEventCreateWithFlags(&P->ev_join[k], cudaEventDisableTiming));
     }
     CUDA_CHECK(cudaEventCreateWithFlags(&P->ev_zero, cudaEventDisableTiming));
+    CUDA_CHECK(cudaEventCreateWithFlags(&P->ev_cs, cudaEventDisableTiming));
 
     int dev = 0, cc_major = 0, optin = 0;
     CUDA_CHECK(cudaGetDevice(&dev));
@@ -1261,6 +1263,7 @@ void mtpr_cuda_free(MtprCudaPot* P)
         if (P->ev_join[k]) cudaEventDestroy(P->ev_join[k]);
     }
     if (P->ev_zero) cudaEventDestroy(P->ev_zero);
+    if (P->ev_cs) cudaEventDestroy(P->ev_cs);
     DevBuf* bufs[] = { &P->count, &P->tc, &P->off, &P->ntype, &P->vx, &P->vy, &P->vz,
                        &P->dists, &P->e, &P->dx, &P->dy, &P->dz,
                        &P->rb_vals, &P->rb_ders, &P->mom,
@@ -1743,6 +1746,24 @@ static void sync_all(MtprCudaPot* P)
         CUDA_CHECK(cudaStreamSynchronize(P->ks[k]));
 }
 
+bool mtpr_cuda_slab(MtprCudaPot* P, MtprCudaSlab& S)
+{
+    const SlabLayout& L = P->L;
+    if (!(P->cutoff > 0.0) || !P->host_chunks.empty() || P->nsub == 0 || P->sub_end < L.nsites)
+        return false;
+    char* d_in = static_cast<char*>(P->d_in.p);
+    S.nsites = L.nsites;
+    S.total = L.total;
+    S.cutoff = P->cutoff;
+    S.off = at<int>(d_in, L.off);
+    S.center = at<int>(d_in, L.center);
+    S.nbr = at<int>(d_in, L.nbr);
+    S.atype = at<int>(d_in, L.atype);
+    S.pos = at<double>(d_in, L.pos);
+    S.stream = (void*)P->cs;
+    return true;
+}
+
 void mtpr_cuda_cancel(MtprCudaPot* P)
 {
     sync_all(P);
@@ -1771,6 +1792,8 @@ void mtpr_cuda_finish(MtprCudaPot* P)
             CUDA_CHECK(cudaEventRecord(P->ev_join[k], P->ks[k]));
             CUDA_CHECK(cudaStreamWaitEvent(P->ks[0], P->ev_join[k], 0));
         }
+        CUDA_CHECK(cudaEventRecord(P->ev_cs, P->cs));          // mtpr_cuda_slab users
+        CUDA_CHECK(cudaStreamWaitEvent(P->ks[0], P->ev_cs, 0));
         // host-chunk sites have no device virial: zero their slots (stale from earlier batches)
         for (const auto& r : P->host_chunks)
             CUDA_CHECK(cudaMemsetAsync(vir_site + 9 * (size_t)r.first, 0,
