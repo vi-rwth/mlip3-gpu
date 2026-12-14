@@ -18,6 +18,8 @@
  *   (AccumulateCombinationGradFlat); results agree with them up to round-off.
  *   For the least-squares steps (MTPR_trainer::LinOptimize), mtpr_train_slae() assembles the system for
  *   the linear coefficients (MTPR_trainer::AddToSLAE over the set) on the device.
+ *   For active learning, mtpr_grade() evaluates the gradients of the site energies and the extrapolation
+ *   grades of a batch of neighborhoods (used by MLMTPR_cuda).
  */
 #ifndef MLIP_GPU_MTPR_CUDA_TRAIN_H
 #define MLIP_GPU_MTPR_CUDA_TRAIN_H
@@ -97,6 +99,19 @@ int  mtpr_train_slae_rows(MtprCudaTrain* T);
 //! C + alpha_scalar_moments linear coefficients (MLMTPR::CalcEFSComponents). M is row-major, only its
 //! elements with j >= i are set.
 void mtpr_train_slae(MtprCudaTrain* T, const double* w, const double* y, double* M, double* v);
+
+//! Active learning (CfgSampling::Grade, CfgSelection): the gradients of the site energies w.r.t. the
+//! coefficients and the extrapolation grades by neighborhoods. Needs only mtpr_train_create(), no
+//! training set: the sites of a batch are given in S (nsites, nnbrs, site_off, site_type, vx, vy, vz,
+//! dist, nbr_type; the other fields are unused). Outputs (host arrays, each may be nullptr):
+//!   rows[s][CoeffCount]   gradient g of site s's energy (AnyLocalMLIP::CalcSiteEnergyGrad)
+//!   grades[s]             max_j |(g invA^T)_j| (MaxVol::CalcSwapGrade with one row per site)
+//!   energy_grad[CoeffCount]  sum of the rows (AnyLocalMLIP::CalcEnergyGrad, selection by configurations)
+//! invA: MaxVol's n x n invA (MaxVol::InvA()), needed for the grades only and uploaded only when invA_id
+//! (MaxVol::InvAId()) differs from the last call's. Always FP64, with the coefficients of
+//! mtpr_train_create() / mtpr_train_set_coeffs().
+void mtpr_grade(MtprCudaTrain* T, const MtprTrainSet& S, double* invA, unsigned long long invA_id,
+                double* grades, double* rows, double* energy_grad = nullptr);
 
 //! Profiling builds (-DMLIP_TRAIN_TIMING): clock cycles per kernel phase, summed over the blocks
 //! since the last reset (forward, gradient and, if jac != nullptr, least-squares derivative kernel;

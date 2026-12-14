@@ -7,6 +7,7 @@
 #include "cfg_sampling.h"
 #include <sstream>
 #include <numeric>
+#include <algorithm>
 
 
 using namespace std;
@@ -128,20 +129,28 @@ double CfgSampling::Grade(Configuration& cfg)
         ERROR("Inconsistent state detected");
 #endif // MLIP_DEBUG
 
-    int row_count = PrepareMatrix(cfg);
-
     double max_local_grade, max_global_grade, max_grade;
 
     vector<double> grades;
-    if (cfg.nbhs.size() == 0)
-        max_grade = max_local_grade = 0.0;
-    else if (MV_nbh_cmpnts_weight != 0)
-    {
-        eqn_counts.resize(cfg.nbhs.size(), 1);
-        max_grade = max_local_grade = maxvol.CalcSwapGrade(&eqn_counts, &grades);
-    }
+    // Selection by neighborhoods only: the MLIP may evaluate the grades itself (GPU MTP), without maxvol.B
+    if (cfg.nbhs.size() != 0 && MV_nbh_cmpnts_weight != 0 &&
+        MV_ene_cmpnts_weight == 0 && MV_frc_cmpnts_weight == 0 && MV_str_cmpnts_weight == 0 &&
+        p_mlip->CalcNbhGrades(cfg, maxvol.InvA(), maxvol.InvAId(), grades))
+        max_grade = max_local_grade = *max_element(grades.begin(), grades.end());
     else
-        max_grade = max_local_grade = maxvol.CalcSwapGrade();
+    {
+        PrepareMatrix(cfg);
+
+        if (cfg.nbhs.size() == 0)
+            max_grade = max_local_grade = 0.0;
+        else if (MV_nbh_cmpnts_weight != 0)
+        {
+            eqn_counts.resize(cfg.nbhs.size(), 1);
+            max_grade = max_local_grade = maxvol.CalcSwapGrade(&eqn_counts, &grades);
+        }
+        else
+            max_grade = max_local_grade = maxvol.CalcSwapGrade();
+    }
     cfg_eval_count++;
 
     if (cfg.is_mpi_splited)

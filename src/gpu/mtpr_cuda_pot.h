@@ -8,6 +8,10 @@
  *   forces/stresses are scattered on the device. If some neighbor vector is not a lattice
  *   translate of the position difference, that call uses explicit vectors instead.
  *   Selected at runtime by the "mlip:gpu" setting; only compiled into libinterface-gpu.
+ *   The coefficient gradients of active learning also run on the device (mtpr_grade() in
+ *   mtpr_cuda_train.h): CalcNbhGrades (grades by neighborhoods, CfgSampling), CalcSiteEnergyGrads
+ *   (rows by neighborhoods, CfgSelection) and CalcEnergyGrad (selection by configurations).
+ *   MLIP_GPU_GRADE=0 keeps them on the CPU.
  */
 #ifndef MLIP_GPU_MTPR_CUDA_POT_H
 #define MLIP_GPU_MTPR_CUDA_POT_H
@@ -16,6 +20,8 @@
 #include "mtpr_cuda.h"
 #include <string>
 #include <vector>
+
+struct MtprCudaTrain;
 
 class MLMTPR_cuda : public MLMTPR
 {
@@ -35,6 +41,14 @@ public:
         return dev_ == nullptr && MLMTPR::CalcEFSLammps(inum, nall, ilist, numneigh,
                                                        firstneigh, x, types, f, en, stresses, site_en);
     }
+
+    //! Gradients of the site energies of all neighborhoods (CfgSelection by neighborhoods), their
+    //! extrapolation grades (CfgSampling) and the gradient of the energy (selection by configurations)
+    //! on the device; the inherited CPU code where it does not apply.
+    void CalcSiteEnergyGrads(Configuration& cfg, double* out_se_grads) override;
+    bool CalcNbhGrades(Configuration& cfg, double* invA, unsigned long long invA_id,
+                       std::vector<double>& out_grades) override;
+    void CalcEnergyGrad(Configuration& cfg, std::vector<double>& out_energy_grad) override;
 
     bool GpuActive() const { return dev_ != nullptr; }
     const MtprFlatPot& flat_pot() const { return flat_; }
@@ -64,6 +78,10 @@ private:
     bool CalcEFS_positions(Configuration& cfg);
     //! Explicit neighbor vectors, per-neighbor derivatives scattered on the host.
     void CalcEFS_explicit(Configuration& cfg);
+    //! mtpr_grade() for the neighborhoods of cfg; false (outputs undefined) if the CPU is to do it.
+    bool GradeGpu(Configuration& cfg, double* invA, unsigned long long invA_id, double* grades, double* rows,
+                  double* energy_grad = nullptr);
+    void DisableGrade(const std::string& why);
 
     MtprCudaPot* dev_ = nullptr;
     int device_ = 0;
@@ -75,6 +93,10 @@ private:
     int  chunks_ = 0;               // pipeline chunks per call; 0 = automatic
     bool timing_ = false;           // MLIP_GPU_TIMING=1: per-call host timing on stderr
     bool list_reuse_ = true;        // MLIP_GPU_LIST_REUSE=0: send the LAMMPS list on every call
+    MtprCudaTrain* grade_ = nullptr; // device state of mtpr_grade(), created at the first use
+    bool grade_gpu_ = true;         // MLIP_GPU_GRADE=0 or a failure: gradients and grades on the CPU
+    std::vector<int> g_off_, g_stype_, g_ntype_;            // host batch of mtpr_grade()
+    std::vector<double> g_vx_, g_vy_, g_vz_, g_dist_;
 };
 
 #endif // MLIP_GPU_MTPR_CUDA_POT_H

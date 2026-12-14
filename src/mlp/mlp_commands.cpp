@@ -10,6 +10,10 @@
 #include "../drivers/basic_drivers.h"
 #include "../drivers/relaxation.h"
 #include "../magnetic_moments.h"
+#include <memory>
+#ifdef MLIP_CUDA
+#include "../gpu/mtpr_cuda_pot.h"
+#endif
 
 
 bool RunAllTests(bool is_parallel);
@@ -45,6 +49,27 @@ bool self_test()
     return true;
 }
 
+
+//! The MTP whose extrapolation grades a command evaluates: with --gpu (CUDA builds) the GPU MTP, which
+//! evaluates them on the device. Removes the option from opts.
+static std::unique_ptr<MLMTPR> LoadMTPForGrades(const string& filename, map<string, string>& opts)
+{
+    bool gpu = false;
+    if (opts.count("gpu"))
+    {
+        const string& v = opts["gpu"];
+        gpu = (v == "true" || v == "TRUE" || v == "1");
+        opts.erase("gpu");
+    }
+#ifdef MLIP_CUDA
+    if (gpu)
+        return std::unique_ptr<MLMTPR>(new MLMTPR_cuda(filename));
+#else
+    if (gpu)
+        Warning("--gpu requested but mlp was built without CUDA support (configure with --gpu); using the CPU");
+#endif
+    return std::unique_ptr<MLMTPR>(new MLMTPR(filename));
+}
 
 bool Commands(const string& command, vector<string>& args, map<string, string>& opts)
 {
@@ -512,6 +537,7 @@ bool Commands(const string& command, vector<string>& args, map<string, string>& 
         "  --threshold_break=<double>: grade calculation will break if configuration grade is above this value, default=11\n"
         "  --add_grade_feature=<bool>: adds grade as a feature to configurations, default true"
         "  --log=<string>: log, default=stdout\n"
+        "  --gpu=<bool>: evaluate the grades on the GPU (builds configured with --gpu), default false\n"
     ) {
         if (args.size() != 3) {
             std::cout << "\tError: 3 arguments required\n";
@@ -525,7 +551,8 @@ bool Commands(const string& command, vector<string>& args, map<string, string>& 
         cout << "MTPR from " << mtp_filename
             << ", input: " << input_filename
             << endl;
-        MLMTPR mtpr(mtp_filename);
+        std::unique_ptr<MLMTPR> p_mtpr = LoadMTPForGrades(mtp_filename, opts);
+        MLMTPR& mtpr = *p_mtpr;
 
         Settings settings;
         settings["add_grade_feature"] = "true";
@@ -1027,6 +1054,7 @@ bool Commands(const string& command, vector<string>& args, map<string, string>& 
         "and writes them to out.cfg.\n"
         "  Options:\n"
         "  --log=<num>: log, default=stdout, output grade for each configuration to this file\n"
+        "  --gpu=<bool>: evaluate the grades on the GPU (builds configured with --gpu), default false\n"
     ) {
 
         if (args.size() != 3) {
@@ -1041,7 +1069,8 @@ bool Commands(const string& command, vector<string>& args, map<string, string>& 
         cout << "MTPR from " << mtp_filename
             << ", input: " << input_filename
             << endl;
-        MLMTPR mtpr(mtp_filename);
+        std::unique_ptr<MLMTPR> p_mtpr = LoadMTPForGrades(mtp_filename, opts);
+        MLMTPR& mtpr = *p_mtpr;
 
         Settings settings;
         settings["threshold_save"] = "0";

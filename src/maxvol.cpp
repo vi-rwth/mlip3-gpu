@@ -16,6 +16,12 @@ using namespace std;
 
 const char* MaxVol::tagname = {"MaxVol"};
 
+void MaxVol::NewInvAId()
+{
+    static unsigned long long counter = 0;
+    invA_id = ++counter;
+}
+
 
 void MaxVol::Reset(int _n, double _init_treshold) 
 {
@@ -31,6 +37,7 @@ void MaxVol::Reset(int _n, double _init_treshold)
     invA.set(0);
     for (int i=0; i<n; i++)
         invA(i, i) = 1.0/init_treshold;
+    NewInvAId();
 
     B.resize(0, n);
     BinvA.resize(1, n);
@@ -154,6 +161,7 @@ void MaxVol::UpdateInvA()
     BLAS_v1_equal_s_mult_M_mult_v2(&bufVect3[0], tmp, &invA(0, 0), &bufVect1[0], n, n);
     // 4. update invA
     BLAS_M_add_s_mult_v1_mult_v2(&invA(0, 0), -1.0, &bufVect3[0], &bufVect2[0], n, n);
+    NewInvAId();
     //cblas_dger(CBLAS_ORDER::CblasColMajor, n, n, -1.0,
     //  &bufVect2[0], 1, &bufVect3[0], 1, &invA(0, 0), n);
 }
@@ -352,6 +360,7 @@ void MaxVol::ReadData(std::ifstream & ifs)
 {
     ifs.read((char*)&A(0, 0), A.size1*A.size2*sizeof(double));
     ifs.read((char*)&invA(0, 0), invA.size1*invA.size2*sizeof(double));
+    NewInvAId();
     if (ifs.fail())
         ERROR("MaxVol::ReadData(): Error loading matrices");
 }

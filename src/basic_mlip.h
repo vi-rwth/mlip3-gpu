@@ -68,6 +68,9 @@ protected:
 public:
     // Functions calculating gradients w.r.t. coefficients. Required by Maxvol-based selection routines
     virtual void CalcSiteEnergyGrad(const Neighborhood& nbh, Array1D& out_se_grad);                 // Must calculate gradient of site energy w.r.t. coefficients and write them in the second argument.
+    virtual void CalcSiteEnergyGrads(Configuration& cfg, double* out_se_grads);                      // Gradients of the site energies of all neighborhoods of cfg (cfg.nbhs must be initialized): CoeffCount() values per neighborhood, in the order of cfg.nbhs, as CalcSiteEnergyGrad
+    virtual bool CalcNbhGrades(Configuration& cfg, double* invA, unsigned long long invA_id,       // Extrapolation grades of the neighborhoods of cfg (selection by site energies): out_grades[i] = max_j |(g_i * invA^T)_j| for the site energy gradient g_i of cfg.nbhs[i], as MaxVol::CalcSwapGrade with one row per neighborhood. invA_id identifies the content of invA (MaxVol::InvAId()). Returns false if the MLIP does not provide it (the caller then uses CalcSiteEnergyGrads and MaxVol)
+                               std::vector<double>& out_grades) { return false; }
     virtual void CalcEnergyGrad(Configuration &cfg, std::vector<double>& out_energy_grad);          // Calculate gradient of energy w.r.t. coefficients and write them in second argument
     virtual void CalcForcesGrad(Configuration& cfg, Array3D& out_frc_grad);                         // Must calculate gradient of the forces w.r.t. coefficients and write them in the third argument
     virtual void CalcStressesGrads(Configuration& cfg, Array3D& out_str_grad);                      // Must calculate gradient of the stress tensor w.r.t. coefficients and write them in the third argument. Order of indices in out_str_grad: (i,j,k) where i,j are the stress tensor components, k indicates derivative over k-th coefficient of MLIP

@@ -79,6 +79,18 @@ void AnyLocalMLIP::CalcSiteEnergyGrad(const Neighborhood& nbh, std::vector<doubl
     AddSiteEnergyGrad(nbh, out_se_grad);
 }
 
+void AnyLocalMLIP::CalcSiteEnergyGrads(Configuration& cfg, double* out_se_grads)
+{
+    const int n = CoeffCount();
+    std::vector<double> tmp(n);
+    for (const Neighborhood& nbh : cfg.nbhs)
+    {
+        CalcSiteEnergyGrad(nbh, tmp);
+        memcpy(out_se_grads, tmp.data(), n*sizeof(double));
+        out_se_grads += n;
+    }
+}
+
 void AnyLocalMLIP::CalcForcesGrad(Configuration& cfg, Array3D& out_frc_grad)
 {
     // calculating EFS components

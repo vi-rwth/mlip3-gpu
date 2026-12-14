@@ -20,6 +20,9 @@
  *                      own slot of a global gradient array; a final kernel sums the slots in
  *                      fixed order, so results do not vary from run to run.
  *
+ *   grade_rows_kernel / grade_max_kernel (mtpr_grade) evaluate, for active learning, the gradient of each
+ *   site energy w.r.t. the coefficients and its extrapolation grade (see "Extrapolation grades" below).
+ *
  *   Chain sweeps are level-scheduled: the moments of one dependency level are independent
  *   targets; a group of g lanes (g per level, a power of two up to 32) sums the entries of a
  *   target and reduces with shuffles. Each block works in one array ("workspace") of dynamic
@@ -143,6 +146,8 @@ struct TrainArgs
     V* jn = nullptr;            // [entry - e_begin][3][alpha_scalar_moments] derivatives of the scalar
                                 // moments w.r.t. the neighbor vector
     V* bval = nullptr;          // [site - s_begin][alpha_scalar_moments] scalar moments
+    // extrapolation grades (grade_rows_kernel): the sites [s_begin, s_end) of a chunk
+    double* rows = nullptr;     // [site - s_begin][ncoeff] gradients of the site energies
 };
 
 // ---------------------------------------------------------------------------------------
@@ -1060,6 +1065,156 @@ __global__ void slae_gemv(const double* X, const double* w, const double* y, int
 }
 
 // ---------------------------------------------------------------------------------------
+// Extrapolation grades (active learning by site energies, CfgSampling::Grade)
+// ---------------------------------------------------------------------------------------
+// grade_rows_kernel (one block per site at a time): the gradient of the site energy w.r.t. all
+// coefficients, AnyLocalMLIP::CalcSiteEnergyGrad (MLMTPR::AccumulateCombinationGradFlat with
+// se_weight = 1 and no derivative weights; train_grad_kernel with dLdE = 1, dLdF = dLdS = 0, where the
+// terms of the derivative weights vanish): tables, basic moments, chain forward, the site-energy
+// derivatives sed of the moments by the chain backward (as train_fwd_kernel), then the row
+//   species coefficient of the central type tc: 1 (the others 0),
+//   linear coefficient i: the scalar moment amm[i],
+//   radial coefficient (tc, tj, mu, xi): sum over the neighbors j of type tj of
+//       RB_xi(d_j) * AM[mu][j],  AM[mu][j] = sum over the basic moments m of mu of sed[m] x^a y^b z^c / d^k
+//   (radial coefficients of the other central types: 0).
+// Always FP64. Workspace: mom [0, amc), sed [amc, 2 amc), tables (TabCols(P, false, true)) at 2 amc,
+// then AM [K][n] and the radial basis RV [R][n].
+// grade_max_kernel: grade[r] = max_j |sum_k rows[r][k] invA[j][k]|, i.e. MaxVol::CalcSwapGrade of a
+// one-row block (BinvA = B * invA^T and its maximal-in-modulus element), as a tiled product.
+// grade_sum_kernel: the sum of the rows, the gradient of the configuration's energy (selection by
+// configurations, AnyLocalMLIP::CalcEnergyGrad).
+
+#define GRADE_TPB 256
+
+template <bool WSG>
+__global__ void __launch_bounds__(GRADE_TPB) grade_rows_kernel(TrainArgs<double> A)
+{
+    extern __shared__ double dsh[];
+    double* const ws = WSG ? A.gws + blockIdx.x * A.ws_stride : dsh;
+    const MtprFlatPot& P = A.P;
+    const int amc = P.alpha_moments_count, aib = P.aib_count, C = P.C, K = P.K, R = P.R;
+    const int tid = threadIdx.x, nt = blockDim.x, lane = tid & 31, warp = tid >> 5, nw = nt >> 5;
+    const int lin = P.Rsize, nc = A.ncoeff;
+    const TabCols TC(P, false, true);
+    double* const mom = ws;
+    double* const sed = ws + amc;
+    double* const T = ws + 2 * amc;
+
+    for (int s = A.s_begin + blockIdx.x; s < A.s_end; s += gridDim.x) {
+        const int o = A.off[s], n = A.off[s + 1] - o, tc = A.stype[s];
+        double* const row = A.rows + (size_t)(s - A.s_begin) * nc;
+        double* const AM = T + TC.ncol * n;
+        double* const RV = AM + K * n;
+
+        // ---- tables, radial basis, basic moments ----
+        build_tables<double>(A, TC, T, o, n, tc, false, true, nullptr, nullptr);
+        for (int j = tid; j < n; j += nt)
+            radial_basis(P, A.dist[o + j], [&](int xi, double v, double) { RV[xi*n + j] = v; });
+        __syncthreads();
+        basic_moments(P, TC, T, n, mom);
+        __syncthreads();
+        for (int m = aib + tid; m < amc; m += nt) mom[m] = 0.0;
+        for (int m = tid; m < amc; m += nt) sed[m] = 0.0;
+        __syncthreads();
+
+        // ---- chain forward, site-energy derivatives of the moments (chain backward) ----
+        run_chain<false>(A.CH, mom, [&](int2 e) {
+            const unsigned u = (unsigned)e.x;
+            return (double)e.y * mom[u & 0xFFFF] * mom[u >> 16];
+        });
+        for (int i = tid; i < P.alpha_scalar_moments; i += nt)
+            sed[__ldg(P.amm + i)] = __ldg(P.coeffs + lin + C + i);
+        __syncthreads();
+        run_chain<true>(A.CH, sed, [&](int2 e) {
+            const unsigned u = (unsigned)e.x;
+            return sed[u >> 16] * (double)e.y * mom[u & 0xFFFF];
+        });
+
+        // ---- linear and species coefficients; radial coefficients of the other central types ----
+        for (int i = tid; i < P.alpha_scalar_moments; i += nt) row[lin + C + i] = mom[__ldg(P.amm + i)];
+        for (int t = tid; t < C; t += nt) row[lin + t] = (t == tc) ? 1.0 : 0.0;
+        for (int q = tid; q < lin; q += nt)
+            if (q / (C * K * R) != tc) row[q] = 0.0;
+
+        // ---- AM[mu][j]: the basic moments of mu contracted with their sed ----
+        for (int idx = tid; idx < K * n; idx += nt) {
+            const int mu = idx / n, j = idx - mu * n;
+            const double x = T[0*n + j], y = T[1*n + j], z = T[2*n + j];
+            double a = 0.0;
+            const int m1 = __ldg(A.pc_start + __ldg(A.mu_pc + mu + 1));
+            for (int m = __ldg(A.pc_start + __ldg(A.mu_pc + mu)); m < m1; m++) {
+                const int4 b = __ldg(A.aibp + m);
+                double px, py, pz, q;
+                powers(x, b.y, px, q);
+                powers(y, b.z, py, q);
+                powers(z, b.w, pz, q);
+                a += sed[__ldg(A.bperm + m)] * (T[(TC.ipk + b.y + b.z + b.w)*n + j] * (px * py * pz));
+            }
+            AM[mu*n + j] = a;
+        }
+        __syncthreads();
+
+        // ---- radial coefficients (tc, tj, mu, xi): a warp per (mu, xi), lanes over the neighbors ----
+        for (int task = warp; task < K * R; task += nw) {
+            const int mu = task / R, xi = task - mu * R;
+            for (int tj = 0; tj < C; tj++) {
+                double g = 0.0;
+                for (int j = lane; j < n; j += 32)
+                    if (__ldg(A.ntype + o + j) == tj) g += RV[xi*n + j] * AM[mu*n + j];
+                g = warp_sum(g);
+                if (lane == 0) row[((tc*C + tj)*K + mu)*R + xi] = g;
+            }
+        }
+        __syncthreads();
+    }
+}
+
+//! sum[k] += sum over the m rows of rows[r][k] (in row order): the gradient of the energy of the sites.
+__global__ void grade_sum_kernel(const double* rows, int m, int n, double* sum)
+{
+    const int k = blockIdx.x * blockDim.x + threadIdx.x;
+    if (k >= n) return;
+    double v = 0.0;
+    for (int r = 0; r < m; r++) v += rows[(size_t)r * n + k];
+    sum[k] += v;
+}
+
+//! Tiles of 32 rows x 32 columns j of rows * invA^T, a block of 32 x 8 threads (4 rows per thread);
+//! the maximal modulus over the tile's columns goes to grade[row] (bits of a nonnegative double, so
+//! atomicMax on the integers orders them as the doubles; grade zeroed before).
+__global__ void __launch_bounds__(256) grade_max_kernel(const double* rows, int nrows, const double* invA,
+                                                        int n, unsigned long long* grade)
+{
+    __shared__ double Rs[32][33], Is[32][33];
+    const int tx = threadIdx.x, ty = threadIdx.y;
+    const int r0 = blockIdx.y * 32, j0 = blockIdx.x * 32;
+    double acc[4] = {0.0, 0.0, 0.0, 0.0};
+    for (int k0 = 0; k0 < n; k0 += 32) {
+        const int k = k0 + tx;
+        for (int q = 0; q < 4; q++) {
+            const int r = ty + 8 * q;
+            Rs[r][tx] = (r0 + r < nrows && k < n) ? rows[(size_t)(r0 + r) * n + k] : 0.0;
+            Is[r][tx] = (j0 + r < n && k < n) ? invA[(size_t)(j0 + r) * n + k] : 0.0;
+        }
+        __syncthreads();
+        #pragma unroll 8
+        for (int c = 0; c < 32; c++) {
+            const double iv = Is[tx][c];
+            #pragma unroll
+            for (int q = 0; q < 4; q++) acc[q] += Rs[ty + 8 * q][c] * iv;
+        }
+        __syncthreads();
+    }
+    #pragma unroll
+    for (int q = 0; q < 4; q++) {
+        double v = (j0 + tx < n) ? fabs(acc[q]) : 0.0;
+        for (int o = 16; o > 0; o >>= 1) v = fmax(v, __shfl_xor_sync(0xffffffffu, v, o));
+        const int r = r0 + ty + 8 * q;
+        if (tx == 0 && r < nrows) atomicMax(grade + r, (unsigned long long)__double_as_longlong(v));
+    }
+}
+
+// ---------------------------------------------------------------------------------------
 // Host side
 // ---------------------------------------------------------------------------------------
 
@@ -1138,6 +1293,16 @@ struct MtprCudaTrain
     double *d_X = nullptr, *d_w = nullptr, *d_y = nullptr;
     double *d_spart = nullptr, *d_M = nullptr, *d_v = nullptr;
     int nchunks = 8;
+
+    // extrapolation grades (mtpr_grade): the batch of the last call (capacities in elements), the rows
+    // of a chunk of its sites, the workspace of grade_rows_kernel if global, invA of MaxVol
+    int *g_off = nullptr, *g_stype = nullptr, *g_ntype = nullptr;
+    double *g_vx = nullptr, *g_vy = nullptr, *g_vz = nullptr, *g_dist = nullptr;
+    unsigned long long* g_grade = nullptr;
+    double *g_rows = nullptr, *g_ws = nullptr, *g_invA = nullptr, *g_egrad = nullptr;
+    size_t g_site_cap = 0, g_nbr_cap = 0, g_rows_cap = 0, g_ws_cap = 0;
+    unsigned long long g_invA_id = 0;       // MaxVol::InvAId() of the uploaded invA (0: none)
+    size_t g_shm = 48 * 1024;               // dynamic shared memory grade_rows_kernel<false> may use
 };
 
 //! Level schedule of the chain as one int array:
@@ -1344,6 +1509,10 @@ void mtpr_train_free(MtprCudaTrain* T)
     if (T->d_chain) cudaFree(T->d_chain);
     cudaFree(T->d_pieces);
     cudaFree(T->d_aibp);
+    for (void* p : {(void*)T->g_off, (void*)T->g_stype, (void*)T->g_ntype, (void*)T->g_vx, (void*)T->g_vy,
+                    (void*)T->g_vz, (void*)T->g_dist, (void*)T->g_grade, (void*)T->g_rows, (void*)T->g_ws,
+                    (void*)T->g_invA, (void*)T->g_egrad})
+        cudaFree(p);
     delete T;
 }
 
@@ -1896,4 +2065,134 @@ int mtpr_train_timing(double* fwd, double* grad, int reset, double* jac)
     (void)fwd; (void)grad; (void)reset; (void)jac;
     return 0;
 #endif
+}
+
+//! (Re)allocate the device array p for n elements (contents lost).
+template <class X> static void grade_alloc(X*& p, size_t n)
+{
+    cudaFree(p);
+    p = nullptr;
+    p = dev_alloc<X>(n);
+}
+
+//! Capacity for n elements, with some headroom for the next batches.
+static size_t grade_cap(size_t n) { return std::max<size_t>(n + n / 4, 1); }
+
+void mtpr_grade(MtprCudaTrain* T, const MtprTrainSet& S, double* invA, unsigned long long invA_id,
+                double* grades, double* rows, double* energy_grad)
+{
+    const MtprFlatPot& P = T->Pd;
+    const int nc = T->ncoeff, ns = S.nsites, nn = S.nnbrs;
+    if (ns <= 0) return;
+    int nmax = 0;
+    for (int s = 0; s < ns; s++) nmax = std::max(nmax, S.site_off[s + 1] - S.site_off[s]);
+
+    // the batch (a capacity is reset first, so that a failed allocation leaves its group to be redone)
+    if (T->g_site_cap < (size_t)ns + 1) {
+        const size_t c = grade_cap((size_t)ns + 1);
+        T->g_site_cap = 0;
+        grade_alloc(T->g_off, c);
+        grade_alloc(T->g_stype, c);
+        grade_alloc(T->g_grade, c);
+        T->g_site_cap = c;
+    }
+    if (T->g_nbr_cap < std::max<size_t>(nn, 1)) {
+        const size_t c = grade_cap(nn);
+        T->g_nbr_cap = 0;
+        grade_alloc(T->g_vx, c);
+        grade_alloc(T->g_vy, c);
+        grade_alloc(T->g_vz, c);
+        grade_alloc(T->g_dist, c);
+        grade_alloc(T->g_ntype, c);
+        T->g_nbr_cap = c;
+    }
+    TRAIN_CHECK(cudaMemcpy(T->g_off, S.site_off, sizeof(int) * ((size_t)ns + 1), cudaMemcpyHostToDevice));
+    TRAIN_CHECK(cudaMemcpy(T->g_stype, S.site_type, sizeof(int) * (size_t)ns, cudaMemcpyHostToDevice));
+    if (nn > 0) {
+        TRAIN_CHECK(cudaMemcpy(T->g_vx, S.vx, sizeof(double) * (size_t)nn, cudaMemcpyHostToDevice));
+        TRAIN_CHECK(cudaMemcpy(T->g_vy, S.vy, sizeof(double) * (size_t)nn, cudaMemcpyHostToDevice));
+        TRAIN_CHECK(cudaMemcpy(T->g_vz, S.vz, sizeof(double) * (size_t)nn, cudaMemcpyHostToDevice));
+        TRAIN_CHECK(cudaMemcpy(T->g_dist, S.dist, sizeof(double) * (size_t)nn, cudaMemcpyHostToDevice));
+        TRAIN_CHECK(cudaMemcpy(T->g_ntype, S.nbr_type, sizeof(int) * (size_t)nn, cudaMemcpyHostToDevice));
+    }
+
+    // invA, only when MaxVol changed it since the last upload
+    if (grades != nullptr && (T->g_invA == nullptr || T->g_invA_id != invA_id)) {
+        if (T->g_invA == nullptr) T->g_invA = dev_alloc<double>((size_t)nc * nc);
+        T->g_invA_id = 0;
+        TRAIN_CHECK(cudaMemcpy(T->g_invA, invA, sizeof(double) * (size_t)nc * nc, cudaMemcpyHostToDevice));
+        T->g_invA_id = invA_id;
+    }
+
+    // row kernel: workspace in shared memory if it fits, else in global memory
+    const size_t ws = 2 * (size_t)P.alpha_moments_count +
+                      (4 + (size_t)P.max_aib_pow + 3 * (size_t)P.K + (size_t)P.R) * (size_t)nmax;
+    size_t shm = sizeof(double) * ws;
+    bool wsg = shm > (size_t)T->max_shmem;
+    int per_sm = 0;
+    if (!wsg) {
+        const void* k = (const void*)grade_rows_kernel<false>;
+        if (shm > T->g_shm) {
+            TRAIN_CHECK(cudaFuncSetAttribute(k, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)shm));
+            T->g_shm = shm;
+        }
+        TRAIN_CHECK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&per_sm, k, GRADE_TPB, shm));
+        wsg = per_sm < 1;
+    }
+    const int grid_max = wsg ? 2 * T->nsm : per_sm * T->nsm;
+    if (wsg) {
+        shm = 0;
+        if (T->g_ws_cap < (size_t)grid_max * ws) {
+            T->g_ws_cap = 0;
+            grade_alloc(T->g_ws, (size_t)grid_max * ws);
+            T->g_ws_cap = (size_t)grid_max * ws;
+        }
+    }
+
+    // chunks of sites whose rows take at most 256 MB on the device
+    const size_t chunk_max = std::max<size_t>(1, ((size_t)256 << 20) / (sizeof(double) * (size_t)nc));
+    const int chunk = (int)std::min<size_t>({(size_t)ns, chunk_max, (size_t)1 << 20});
+    if (T->g_rows_cap < (size_t)chunk * nc) {
+        T->g_rows_cap = 0;
+        grade_alloc(T->g_rows, (size_t)chunk * nc);
+        T->g_rows_cap = (size_t)chunk * nc;
+    }
+    if (grades != nullptr)
+        TRAIN_CHECK(cudaMemset(T->g_grade, 0, sizeof(unsigned long long) * (size_t)ns));
+    if (energy_grad != nullptr) {
+        if (T->g_egrad == nullptr) T->g_egrad = dev_alloc<double>(nc);
+        TRAIN_CHECK(cudaMemset(T->g_egrad, 0, sizeof(double) * (size_t)nc));
+    }
+
+    TrainArgs<double> A = make_args<double>(T);
+    A.off = T->g_off; A.stype = T->g_stype; A.ntype = T->g_ntype;
+    A.vx = T->g_vx; A.vy = T->g_vy; A.vz = T->g_vz; A.dist = T->g_dist;
+    A.rows = T->g_rows; A.ncoeff = nc;
+    A.gws = T->g_ws; A.ws_stride = ws;
+    for (int b = 0; b < ns; b += chunk) {
+        const int e = std::min(ns, b + chunk), m = e - b;
+        A.s_begin = b; A.s_end = e;
+        const int grid = std::min(grid_max, m);
+        if (wsg) grade_rows_kernel<true><<<grid, GRADE_TPB>>>(A);
+        else     grade_rows_kernel<false><<<grid, GRADE_TPB, shm>>>(A);
+        TRAIN_CHECK(cudaGetLastError());
+        if (grades != nullptr) {
+            grade_max_kernel<<<dim3((nc + 31) / 32, (m + 31) / 32), dim3(32, 8)>>>(T->g_rows, m, T->g_invA, nc,
+                                                                                 T->g_grade + b);
+            TRAIN_CHECK(cudaGetLastError());
+        }
+        if (energy_grad != nullptr) {
+            grade_sum_kernel<<<(nc + 127) / 128, 128>>>(T->g_rows, m, nc, T->g_egrad);
+            TRAIN_CHECK(cudaGetLastError());
+        }
+        if (rows != nullptr)
+            TRAIN_CHECK(cudaMemcpy(rows + (size_t)b * nc, T->g_rows, sizeof(double) * (size_t)m * nc,
+                                   cudaMemcpyDeviceToHost));
+    }
+    if (energy_grad != nullptr)
+        TRAIN_CHECK(cudaMemcpy(energy_grad, T->g_egrad, sizeof(double) * (size_t)nc, cudaMemcpyDeviceToHost));
+    if (grades != nullptr)      // the bits of the doubles
+        TRAIN_CHECK(cudaMemcpy(grades, T->g_grade, sizeof(double) * (size_t)ns, cudaMemcpyDeviceToHost));
+    else
+        TRAIN_CHECK(cudaDeviceSynchronize());
 }

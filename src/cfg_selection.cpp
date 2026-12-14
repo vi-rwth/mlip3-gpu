@@ -221,14 +221,10 @@ int CfgSelection::PrepareMatrix(Configuration& cfg)
         }
     }
 
-    if (MV_nbh_cmpnts_weight != 0.0)        // Selection by neighborhoods
+    if (MV_nbh_cmpnts_weight != 0.0 && cfg.nbhs.size() != 0)        // Selection by neighborhoods
     {
-        vector<double> tmp(n);
-        for (Neighborhood nbh : cfg.nbhs)
-        {
-            p_mlip->CalcSiteEnergyGrad(nbh, tmp);
-            memcpy(&maxvol.B(row_count++, 0), &tmp[0], n*sizeof(double));
-        }
+        p_mlip->CalcSiteEnergyGrads(cfg, &maxvol.B(row_count, 0));
+        row_count += (int)cfg.nbhs.size();
     }
 
     return row_count;

@@ -36,6 +36,9 @@ private:
     
     unsigned int eval_cntr = 0; // counts BinvA calculations
 
+    unsigned long long invA_id = 0; // changes whenever invA does (device copies of invA are keyed by it)
+    void NewInvAId();
+
 protected:
     static const char* tagname; // tag name of object
     int n = 0;                  // size of A is n x n. Read only
@@ -79,6 +82,8 @@ public:
     void Reset(int _n, double _init_treshold = 1.0e-5);          //!< Resets maxvol object 
 
     int InitedRowsCount();                                       //!< Returns the number of inited rows in A
+    double* InvA() { return invA.data(); }                       //!< A^(-T), n x n row-ordered (BinvA = B * InvA^T)
+    unsigned long long InvAId() const { return invA_id; }        //!< Identifies the content of InvA(): differs after any change of it
     //void RecalculateInvA();                                    //!< Not actually required
 
     double CalcSwapGrade(   std::vector<int>* rows_ranges=nullptr,

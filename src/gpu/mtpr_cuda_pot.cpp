@@ -2,6 +2,7 @@
  *   Released under the BSD 2-Clause License, see the LICENSE file.
  */
 #include "mtpr_cuda_pot.h"
+#include "mtpr_cuda_train.h"
 #include "../common/comm.h"
 
 #include <cuda_runtime.h>
@@ -76,10 +77,13 @@ MLMTPR_cuda::MLMTPR_cuda(const std::string& fnm, bool fp32)
         timing_ = std::atoi(t) != 0;
     if (const char* r = std::getenv("MLIP_GPU_LIST_REUSE"))
         list_reuse_ = std::atoi(r) != 0;
+    if (const char* g = std::getenv("MLIP_GPU_GRADE"))
+        grade_gpu_ = std::atoi(g) != 0;
 }
 
 MLMTPR_cuda::~MLMTPR_cuda()
 {
+    mtpr_train_free(grade_);
     mtpr_cuda_free(dev_);
 }
 
@@ -413,4 +417,93 @@ void MLMTPR_cuda::CalcEFS_explicit(Configuration& cfg)
                     cfg.stresses[a][b] -= d[a] * nb.vecs[j][b];
         }
     }
+}
+
+void MLMTPR_cuda::DisableGrade(const std::string& why)
+{
+    mtpr_train_free(grade_);
+    grade_ = nullptr;
+    grade_gpu_ = false;
+    cudaGetLastError();
+    std::fprintf(stderr, "WARNING: CUDA extrapolation grades on rank %d unavailable (%s); using the CPU\n",
+                 mpi.rank, why.c_str());
+}
+
+bool MLMTPR_cuda::GradeGpu(Configuration& cfg, double* invA, unsigned long long invA_id,
+                           double* grades, double* rows, double* energy_grad)
+{
+    if (dev_ == nullptr || !grade_gpu_ || cfg.nbhs.empty())
+        return false;
+
+    // the neighborhoods as explicit vectors (an atom type absent from the potential throws here, as on the CPU)
+    const int nsites = (int)cfg.nbhs.size();
+    g_off_.resize(nsites + 1);
+    g_stype_.resize(nsites);
+    g_off_[0] = 0;
+    for (int s = 0; s < nsites; s++) {
+        if (cfg.nbhs[s].count > INT_MAX - g_off_[s])
+            return false;
+        g_off_[s + 1] = g_off_[s] + cfg.nbhs[s].count;
+    }
+    const int total = g_off_[nsites];
+    g_vx_.resize(total); g_vy_.resize(total); g_vz_.resize(total); g_dist_.resize(total);
+    g_ntype_.resize(total);
+    for (int s = 0; s < nsites; s++) {
+        const Neighborhood& nb = cfg.nbhs[s];
+        g_stype_[s] = type_from_atomic_number(nb.my_type);
+        const int base = g_off_[s];
+        for (int j = 0; j < nb.count; j++) {
+            g_vx_[base + j] = nb.vecs[j][0];
+            g_vy_[base + j] = nb.vecs[j][1];
+            g_vz_[base + j] = nb.vecs[j][2];
+            g_dist_[base + j] = nb.dists[j];
+            g_ntype_[base + j] = type_from_atomic_number(nb.types[j]);
+        }
+    }
+    MtprTrainSet S;
+    S.nsites = nsites;
+    S.nnbrs = total;
+    S.site_off = g_off_.data();
+    S.site_type = g_stype_.data();
+    S.vx = g_vx_.data(); S.vy = g_vy_.data(); S.vz = g_vz_.data(); S.dist = g_dist_.data();
+    S.nbr_type = g_ntype_.data();
+
+    try {
+        SelectDevice();
+        if (grade_ == nullptr) {
+            char why[256] = {0};
+            grade_ = mtpr_train_create(flat_pot(), why, sizeof(why), false);
+            if (grade_ == nullptr) {
+                DisableGrade(why);
+                return false;
+            }
+        }
+        mtpr_grade(grade_, S, invA, invA_id, grades, rows, energy_grad);
+        return true;
+    } catch (const std::exception& e) {     // CUDA errors (std::runtime_error), host memory
+        DisableGrade(e.what());
+    }
+    return false;
+}
+
+void MLMTPR_cuda::CalcSiteEnergyGrads(Configuration& cfg, double* out_se_grads)
+{
+    if (!GradeGpu(cfg, nullptr, 0, nullptr, out_se_grads))
+        MLMTPR::CalcSiteEnergyGrads(cfg, out_se_grads);
+}
+
+bool MLMTPR_cuda::CalcNbhGrades(Configuration& cfg, double* invA, unsigned long long invA_id,
+                                std::vector<double>& out_grades)
+{
+    out_grades.resize(cfg.nbhs.size());
+    return GradeGpu(cfg, invA, invA_id, out_grades.data(), nullptr);
+}
+
+void MLMTPR_cuda::CalcEnergyGrad(Configuration& cfg, std::vector<double>& out_energy_grad)
+{
+    if (cfg.nbh_cutoff != CutOff())
+        cfg.InitNbhs(CutOff());
+    out_energy_grad.resize(CoeffCount());
+    if (!GradeGpu(cfg, nullptr, 0, nullptr, nullptr, out_energy_grad.data()))
+        MLMTPR::CalcEnergyGrad(cfg, out_energy_grad);
 }

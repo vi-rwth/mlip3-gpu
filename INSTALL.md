@@ -115,6 +115,16 @@ assembly also defaults to FP64. To try FP32 derivatives in that step, set
 `MLIP_GPU_TRAIN_SLAE_FP32=1` for the same mixed-precision command. The
 assembled system and its solve remain in FP64.
 
+Extrapolation grades for active learning also run on the GPU whenever the GPU
+potential is used: in LAMMPS with `gpu=true` and `extrapolation_control=true`,
+and in `mlp calculate_grade` or `mlp sample` with `--gpu=true`. This covers both
+`--al_mode=cfg` (energy weight, the default) and `--al_mode=nbh` (site energy
+weight). For `nbh`, the whole grade runs on the GPU. For `cfg`, the GPU computes
+the energy gradient and the small remaining product runs on the CPU. Grades
+always use FP64. Selection states with force or stress weights still compute
+those gradients on the CPU. Set `MLIP_GPU_GRADE=0` to compute all grades on the
+CPU.
+
 ## LAMMPS interface
 
 Build `lib/lib_mlip_interface.a` with `make -j 4 libinterface` after CPU

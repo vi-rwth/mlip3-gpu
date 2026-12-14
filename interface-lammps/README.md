@@ -77,6 +77,10 @@ pair_coeff * *
   FP32, sums over atoms in FP64). For FP32 relaxations, use `min_style fire`
   (not `min_style cg`); use FP64 for tight relaxations, finite differences, or
   active-learning `extrapolation_control=true`.
+- With `gpu=true`, `extrapolation_control=true` computes the extrapolation
+  grades on the GPU (FP64) for both `cfg` and `nbh` active-learning modes.
+  Configurations are still assembled on the host, so this path is slower than
+  plain GPU MD.
 - For multi-GPU MPI runs, use one MPI rank per GPU.
 
 Ready-to-run CPU, GPU FP64, and GPU FP32 input scripts using a bundled Cu
