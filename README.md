@@ -6,6 +6,45 @@ LAMMPS. Use the `mlp` executable to train and evaluate potentials, or build the
 bundled LAMMPS pair style to run MD simulations. Both workflows support CPU and
 NVIDIA GPU execution in FP64 or opt-in mixed precision (`fp32`).
 
+## Changes from upstream MLIP-3 GPU
+
+This fork of [MLIP-3 GPU](https://github.com/Masvelll/mlip-3-gpu) computes the
+**extrapolation grades for active learning on the GPU**. Upstream computes them
+on the CPU even when the potential runs on the GPU. Without extrapolation
+control, this fork behaves exactly like upstream.
+
+- **LAMMPS (`gpu=true` with `extrapolation_control=true`):** MD stays on the
+  fast GPU path. The grade is computed on the GPU from the neighbor list
+  already there for the forces, alongside the force kernels. Each step copies
+  back only the grade. The CPU builds a configuration only for a step that is
+  saved (`threshold_save`) or stops the run (`threshold_break`).
+- **Both modes:** `cfg` (energy weight, the default) and `nbh` (site-energy
+  weight). Grades always use FP64.
+- **`mlp`:** `calculate_grade` and `sample` take `--gpu=true`. Selection by
+  neighborhoods also computes its gradients on the GPU.
+- **Limits and switches:** selection states with force or stress weights still
+  use the CPU. `MLIP_GPU_GRADE=0` computes all grades on the CPU.
+
+### Benchmark: LAMMPS MD with extrapolation control
+
+The system has 2,160 atoms of 4 types, with a level-10 MTP and a dump every 10
+steps. The CPU runs used an AMD EPYC 9555P (64 cores) and the GPU runs used
+H200s. "With grade" means the grade was computed every step but no
+configuration exceeded the threshold, so nothing was written to
+`preselected.cfg`. Steps that do write a configuration are slightly slower.
+
+| Hardware | Grade | ns/day | Timesteps/s | Atom-steps/s | Cost of the grade |
+|---|---|---|---|---|---|
+| CPU, 64 cores | no | 27.539 | 637.5 | 1.377 M | |
+| CPU, 64 cores | yes | 9.490 | 219.7 | 474.5 k | −66 % |
+| 1× H200 | no | 41.950 | 971.1 | 2.097 M | |
+| 1× H200 | yes | 34.915 | 808.2 | 1.746 M | −17 % |
+| 2× H200 | no | 71.375 | 1652.2 | 3.569 M | |
+| 2× H200 | yes | 53.841 | 1246.3 | 2.692 M | −25 % |
+
+With extrapolation control, one H200 is 3.7× faster than the 64-core CPU and
+two H200s are 5.7× faster.
+
 ## Performance highlights
 
 Summary results from the [MTP-GPU preprint](https://arxiv.org/abs/2612.03837):
